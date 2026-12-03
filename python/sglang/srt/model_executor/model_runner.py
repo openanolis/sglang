@@ -39,6 +39,13 @@ from sglang.srt.configs.model_config import (
     ModelImpl,
     is_kimi_k31,
 )
+from sglang.srt.configs.model_execution import (
+    ModelExecutionConfig,
+    ModelRole,
+    build_moe_backends,
+    entry_leaf_values,
+    model_execution_config,
+)
 from sglang.srt.configs.update_config import adjust_config_with_unaligned_cpu_tp
 from sglang.srt.debug_utils.dumper import dumper
 from sglang.srt.distributed import bootstrap
@@ -364,6 +371,8 @@ class ModelRunner:
     """ModelRunner runs the forward passes of the models."""
 
     watermark: Optional[WatermarkEngine] = None
+    # Set by __init__; a runner is the target's unless built as a draft.
+    is_draft_worker: bool = False
     # Unlimited-OCR v2 only; see maybe_init_uocr_greedy_graph.
     uocr_greedy_graph: Optional[UocrGreedyGraph] = None
     canary_manager: Optional[CanaryManager] = None
@@ -711,6 +720,7 @@ class ModelRunner:
             update_model_fields=self.update_model_fields,
             recapture_cuda_graph=self.recapture_decode_cuda_graph,
             get_model_runner=lambda: self,
+            weight_scope=self.weight_update_scope,
         )
 
     def init_spec_aux_hidden_state(self):
@@ -1406,6 +1416,7 @@ class ModelRunner:
 
         prebuild_deepep_v2_buffer(model=self.model)
 
+    @_in_model_scope
     def init_routed_experts_capturer(self):
         if self.is_draft_worker:
             # Capture is target-only. The draft worker runs in the same process
@@ -1415,7 +1426,6 @@ class ModelRunner:
 
         set_global_experts_capturer(
             RoutedExpertsCapturer.create(
-                model=self.model,
                 model_config=self.model_config,
                 num_tokens=self.runner_ids.capture_token_capacity(
                     self.max_token_pool_size
@@ -1512,8 +1522,19 @@ class ModelRunner:
             load_format=draft_load_format,
         )
 
+        if model_execution_config(self.model_role) is None:
+            from sglang.srt.model_loader.loader import resolve_model_shared_experts
+
+            moe_backends = build_moe_backends(self.model_role)
+            with get_model().override(moe_backends=moe_backends):
+                shared_experts = resolve_model_shared_experts(
+                    self.model_config, self.load_config
+                )
+            self._unresolved_role_config = ModelExecutionConfig(
+                moe_backends=moe_backends, shared_experts=shared_experts
+            )
         try:
-            with self._load_format_scope(draft_load_format):
+            with self._load_format_scope(draft_load_format), self.model_context():
                 loaded = load_model_with_memory_saver(
                     model_config=self.model_config,
                     load_config=self.load_config,
@@ -1738,13 +1759,33 @@ class ModelRunner:
                 return size_full
         return self.effective_max_total_num_tokens
 
+    @property
+    def model_role(self) -> ModelRole:
+        """Which of the process's models this runner builds and executes."""
+        return ModelRole.DRAFT if self.is_draft_worker else ModelRole.TARGET
+
     def model_context(self):
         """Select the per-model values of this runner's current model.
 
-        Reads ``self.model`` when entered and restores the previous values on
-        exit, including on exceptions.
+        Values come from the entry resolved for the runner's role before its
+        model was built (none without one); the previous values are restored
+        on exit, including on exceptions.
         """
-        return get_model().override(shared_experts=self.model.shared_experts_config)
+        return get_model().override(**entry_leaf_values(self._execution_config()))
+
+    def weight_update_scope(self):
+        """The scope a weight update of this runner runs in: its model scope,
+        which selects the MoE choices its layers were built with, since
+        post-processing prepares the reloaded weights for them."""
+        return self.model_context()
+
+    # Resolved here, once, only for a runner whose process installed no table
+    # (tools and tests that build a runner without a scheduler).
+    _unresolved_role_config: Optional[ModelExecutionConfig] = None
+
+    def _execution_config(self) -> Optional[ModelExecutionConfig]:
+        entry = model_execution_config(self.model_role)
+        return entry if entry is not None else self._unresolved_role_config
 
     def _load_format_scope(self, load_format: Optional[str]):
         """Make this runner's load format the published one while it loads.
@@ -1794,6 +1835,7 @@ class ModelRunner:
             )
         )
 
+    @_in_model_scope
     def _get_attention_backend(self, init_new_workspace: bool = False):
         return get_attention_backend(
             model_runner=self, init_new_workspace=init_new_workspace
