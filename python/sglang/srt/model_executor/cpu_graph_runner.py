@@ -852,6 +852,7 @@ def register_fake_ops(tp_size: int):
         num_fused_shared_experts,
         routed_scaling_factor,
         num_token_non_padded,
+        shared_expert_weight=1.0,
     ):
         num_tokens = hidden_states.shape[0]
         shape = (num_tokens, topk)
@@ -897,6 +898,21 @@ def register_fake_ops(tp_size: int):
         return (
             torch.empty(shape, device=hidden_states.device, dtype=torch.float),
             torch.empty(shape, device=hidden_states.device, dtype=torch.int),
+        )
+
+    @register_cpu_compile_fake("topk_sqrtsoftplus_cpu")
+    def _(
+        hidden_states,
+        gating_output,
+        topk,
+        renormalize,
+        correction_bias=None,
+    ):
+        num_tokens = hidden_states.shape[0]
+        shape = (num_tokens, topk)
+        return (
+            torch.empty(shape, device=hidden_states.device, dtype=torch.float32),
+            torch.empty(shape, device=hidden_states.device, dtype=torch.int32),
         )
 
     for act_op in [
