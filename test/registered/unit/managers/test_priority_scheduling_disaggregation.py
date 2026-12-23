@@ -264,7 +264,6 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         queue.pp_size = 1
         queue.queue = decode_queue(ListKind.PD_PREALLOC, decode_reqs)
         queue.retracted_queue = []
-        queue.num_reserved_decode_tokens = 0
         queue.draft_kv_ring = None
         # `move_preallocated` credits this counter; `__new__` skips the __init__
         # that seeds it.
@@ -332,6 +331,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
             queue.req_to_token_pool,
             queue.token_to_kv_pool_allocator,
             0,
+            tree_cache=queue.tree_cache,
             bind_window_tails=False,
         )
         return queue
@@ -349,6 +349,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
                 queue = self._new_queue(reqs)
                 queue.scheduler.enable_priority_scheduling = False
                 queue.scheduler.enable_hisparse = True
+                queue.preallocator.hisparse = True
                 queue.scheduler.enable_decode_hicache = False
                 queue.scheduler.hisparse_coordinator = SimpleNamespace(
                     padded_buffer_size=4160,
@@ -370,7 +371,6 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
                         for _ in range(pending)
                     ],
                 )
-                queue._uses_swa_reservation = MagicMock(return_value=False)
                 queue._send_kv_metadata = MagicMock()
 
                 preallocated, failed = queue.move_preallocated(
@@ -476,7 +476,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
     def test_admission_without_radix_cache_charges_the_alloc_hook(self):
         """Bug regression: with the decode radix cache disabled, admission
         charged the raw fill length while ``_pre_alloc`` allocates the
-        page-rounded ``_required_alloc_tokens``. On a paged pool a request
+        page-rounded ``alloc_tokens``. On a paged pool a request
         could pass admission and then fail allocation; the radix-cache path
         already charged the rounded amount. Admission must charge what the
         pool will allocate, so the mocked charge decides whether the request
@@ -486,13 +486,13 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
                 decode_req = self._new_decode_req("req", 1)
                 queue = self._new_queue([decode_req])
                 queue.token_to_kv_pool_allocator.available_size.return_value = 100
-                queue._required_alloc_tokens = MagicMock(return_value=charge)
+                queue.preallocator.alloc_tokens = MagicMock(return_value=charge)
 
                 preallocated, failed = queue.move_preallocated(
                     queue.transfer_queue.queue
                 )
 
-                queue._required_alloc_tokens.assert_called_once_with(
+                queue.preallocator.alloc_tokens.assert_called_once_with(
                     fill_len=3, prefix_len=0
                 )
                 self.assertEqual(preallocated, [decode_req] if fits else [])

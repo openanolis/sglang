@@ -461,7 +461,6 @@ class TestDecodeLockRefScenarios(CustomTestCase):
 
         queue.queue = decode_queue(ListKind.PD_PREALLOC, [decode_req])
         queue.retracted_queue = []
-        queue.num_reserved_decode_tokens = 0
         queue._num_published_destinations = 0
         queue.transfer_queue = SimpleNamespace(
             queue=decode_queue(ListKind.PD_RECEIVING)
@@ -530,8 +529,14 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         queue.tree_cache.window_evictable_size.return_value = 0
         scheduler.tp_worker.is_hybrid_swa = True
         queue.preallocator = DecodePreallocator(
-            queue.req_to_token_pool, allocator, 0, bind_window_tails=True
+            queue.req_to_token_pool,
+            allocator,
+            0,
+            tree_cache=queue.tree_cache,
+            full_counters=True,
+            bind_window_tails=True,
         )
+        queue.preallocator.storage = queue._storage
         queue.preallocator.window_tails = MagicMock(return_value={"swa": 8})
         queue.tree_cache.full_evictable_size.side_effect = lambda: (
             0 if queue._match_prefix_and_lock.called else 32
