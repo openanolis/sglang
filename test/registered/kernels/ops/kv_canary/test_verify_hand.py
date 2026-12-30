@@ -523,7 +523,8 @@ class TestViolationField:
             _fail_bits(cuda_log), consts.FailReason.VERIFY_CHAIN_HASH_MISMATCH
         )
 
-    def test_violation_real_kv_hash_mismatch(self) -> None:
+    @pytest.mark.parametrize("prev", [-1, consts.UNBOUND_ROW])
+    def test_violation_real_kv_hash_mismatch(self, prev) -> None:
         """Mutate one byte of a RealKvSource tensor after writing the chain → REAL_KV_HASH bit on verify."""
         buf_pair = _buf_pair()
         sources_cuda = make_real_kv_sources(count=1, device=_DEVICE)
@@ -544,7 +545,7 @@ class TestViolationField:
         sources_cuda[0].tensor[1, 0] ^= 0xFF
         sources_ref[0].tensor.copy_(sources_cuda[0].tensor)
 
-        plan_pair = _plan_pair_single(slot_idx=1, position=0)
+        plan_pair = _plan_pair_single(slot_idx=1, position=0, prev_slot_idx=prev)
         cuda_log, _ = run_verify_diff(
             buf_pair=buf_pair,
             plan_pair=plan_pair,
@@ -552,9 +553,11 @@ class TestViolationField:
             real_kv_hash_mode=consts.RealKvHashMode.ALL,
         )
 
-        assert_only_bits_set(
-            _fail_bits(cuda_log), consts.FailReason.VERIFY_REAL_KV_HASH_MISMATCH
-        )
+        expected = [consts.FailReason.VERIFY_REAL_KV_HASH_MISMATCH]
+        if prev == consts.UNBOUND_ROW:
+            expected.insert(0, consts.FailReason.VERIFY_ROW_UNBOUND)
+        assert cuda_log.write_index.item() == len(expected)
+        assert [_fail_bits(cuda_log, i) for i in range(len(expected))] == expected
 
     @pytest.mark.parametrize("bit_to_trigger", ["POSITION", "PREV_HASH", "REAL_KV"])
     @pytest.mark.parametrize("injection_position", ["head", "mid", "last"])
@@ -1943,6 +1946,7 @@ class TestVerifyExpectedInputIds:
         stored_token: int,
         expected_input_id: int,
         check_verify_expected_token: bool = True,
+        skip_unknown_stored_token: bool = False,
     ) -> FakeViolationLog:
         buf_pair = _buf_pair()
         _stamp_head(buf_pair, slot_idx=1, token=stored_token)
@@ -1953,8 +1957,32 @@ class TestVerifyExpectedInputIds:
             buf_pair=buf_pair,
             plan_pair=plan_pair,
             check_verify_expected_token=check_verify_expected_token,
+            skip_unknown_stored_token=skip_unknown_stored_token,
         )
         return cuda_log
+
+    def test_an_unknown_stored_token_is_a_mismatch(self) -> None:
+        """A label recording its token as unknown, against a known expected token,
+        is reported unless the launch's rows can hold guesses."""
+        log = self._run(stored_token=consts.UNKNOWN_TOKEN, expected_input_id=17)
+        assert _n_violations(log) == 1
+        assert_only_bits_set(
+            _fail_bits(log), int(consts.FailReason.VERIFY_TOKEN_MISMATCH)
+        )
+
+    def test_a_launch_that_labels_guesses_skips_only_an_unknown_stored_token(
+        self,
+    ) -> None:
+        skipped = self._run(
+            stored_token=consts.UNKNOWN_TOKEN,
+            expected_input_id=17,
+            skip_unknown_stored_token=True,
+        )
+        assert _n_violations(skipped) == 0
+        wrong = self._run(
+            stored_token=16, expected_input_id=17, skip_unknown_stored_token=True
+        )
+        assert _n_violations(wrong) == 1
 
     def test_sentinel_skips_token_check(self) -> None:
         """``expected_input_id == -1`` must not fire even if stored token differs."""

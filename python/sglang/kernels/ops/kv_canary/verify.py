@@ -13,6 +13,7 @@ from sglang.kernels.ops.kv_canary.label_rows import (
     LABEL_BYTES,
     as_label_rows,
 )
+from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -191,7 +192,7 @@ class VerifyOrWriteContext:
             so host can attribute a violation back to its source launch.
         violation_ring: Global append-only sink, shape [ring_capacity, VIOLATION_FIELDS], int64. Shared across
             all canary launches; fill-once.
-        violation_write_index: Global monotonic violation counter, shape [1], int32.
+        violation_write_index: Global int32 counter of shape [1] that saturates at INT32_MAX.
         slot_run_counter: Health counter, shape [1], int64. Verify increments by active entries processed;
             write increments by write entries processed.
         kernel_run_counter: Health counter, shape [1], int64. Incremented by 1 per call.
@@ -216,37 +217,39 @@ class VerifyOrWriteContext:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class VerifyPlan:
-    """Flat verify entries consumed by launch_canary_verify_kernel.
+class ForwardChecks:
+    """One layout per request, borrowing physical IDs through HEAD and TAIL.
 
-    Each row is a self-contained (slot_idx, position, prev_slot_idx) triple, so the verify kernel makes no
-    assumption about the entry's source — per-forward derivation, sweep over running reqs, and sweep over
-    radix-cache orphan slots all populate the same schema. prev_slot_idx == -1 flags a chain-seed entry (kernel
-    anchors on the hardcoded CANARY_CHAIN_ANCHOR constant instead of reading a predecessor).
-
-    Sized to a cuda-graph-captured capacity; active prefix is verify_num_valid[0]. Padding tail entries are
-    unspecified — kernel skips tid >= verify_num_valid[0].
-
-    Fields:
-        verify_slot_indices: Canary slot index per entry, shape [verify_capacity], int64. Already SWA-translated
-            for the SWA group.
-        verify_expected_tokens: Source-of-truth token id per entry, shape [verify_capacity], int64.
-            The plan-side entries kernel gathers from
-            ``CanaryDeviceState.req_to_verify_expected_tokens[rp, position + kv_token_id_vs_position_offset]``;
-            entries that fall outside the pool's row (e.g. EAGLE draft's last slot rotating in a bonus
-            token, or padding beyond the per-req length) get the ``-1`` sentinel. The verify kernel
-            compares against the stored canary token and skips when this is ``-1``.
-        verify_expected_positions: Expected sequence position per entry, shape [verify_capacity], int64.
-        verify_prev_slot_indices: Chain predecessor slot per entry, shape [verify_capacity], int64. -1 = chain
-            head (anchor on CANARY_CHAIN_ANCHOR). Explicit (not derived from verify_slot_indices[i-1])
-            because chain heads, SWA window starts, cross-req boundaries, and radix-orphan extras break the
-            "predecessor == previous array entry" assumption.
-        verify_num_valid: Active entry count, shape [1], int32. Clamped by the plan kernel to
-            min(total_requested, verify_capacity) so the verify kernel grid never reads past the buffer.
-        enable: Run-this-step flag, shape [1], int32. 1 = verify kernel runs as usual; 0 = the plan kernel
-            detected overflow (requested > verify_capacity) and the entire verify launch is skipped this step.
-            Allocated as 1 by default; the plan kernel rewrites it every step.
+    Each row holds the storage bounds, first token offset, logical start and
+    any gap between a draft's sink and recent tokens.
     """
+
+    verify_expected_tokens: torch.Tensor
+    verify_num_valid: torch.Tensor
+    enable: torch.Tensor
+    offsets: torch.Tensor
+    history_offsets: torch.Tensor
+    token_shift: int
+    reference_limit: int
+    row_layout: torch.Tensor
+    first: int
+    rows: PhysicalRows
+    # TAIL checks the last live prefix row against the digest saved by HEAD.
+    observations: torch.Tensor | None = None
+
+    @property
+    def verify_slot_indices(self) -> torch.Tensor:
+        return self.rows.flat()
+
+    @staticmethod
+    def allocation_bytes(lanes: int) -> int:
+        # The workspace shares history and its offsets across bands.
+        return 2 * torch.int32.itemsize + (6 * lanes + 1) * torch.int64.itemsize
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class VerifyPlan:
+    """Explicit tree entries. Adjacent rows can be siblings."""
 
     verify_slot_indices: torch.Tensor
     verify_expected_tokens: torch.Tensor
@@ -302,11 +305,12 @@ class VerifyPlan:
 def launch_canary_verify_kernel(
     *,
     context: VerifyOrWriteContext,
-    plan: VerifyPlan,
+    plan: VerifyPlan | ForwardChecks,
     check_verify_expected_token: bool,
     check_fingerprint: bool = True,
+    skip_unknown_stored_token: bool = False,
 ) -> None:
-    """Verify one canary buffer against a VerifyPlan.
+    """Verify cached labels from a forward or an explicit tree sweep.
 
     A fixed persistent grid of `kPersistentBlocks * kVerifyBlockSize` CUDA threads grid-strides over active
     verify entries. Each thread reads the slot's 4 stored int64 fields (token_id, position, prev_hash,
@@ -327,13 +331,16 @@ def launch_canary_verify_kernel(
     Args:
         context: Shared verify/write launch context, including canary buffer, launch tag, violation sink,
             health counters, and real KV fingerprint sources.
-        plan: Pre-allocated VerifyPlan; addresses baked into cuda-graph capture.
+        plan: A forward borrows stable attention storage. A sweep supplies explicit entries.
         check_fingerprint: Compare each row's real_kv_hash with its bytes. Off for the head pass: the
             rows a forward's head stamps carry no fingerprint until its tail seals them.
+        skip_unknown_stored_token: Do not compare a row whose stored token is ``UNKNOWN_TOKEN`` with
+            the request's: a draft step whose rows can hold its own guesses labels them so. Off, an
+            unknown stored token against a known expected one is a token mismatch.
 
-    Token-to-KV slot 0 is unconditionally skipped by the verify kernel: SGLang's TokenToKVPoolAllocator
-    reserves it for padded-token dummy writes, and zero-initialized req_to_token entries therefore point to
-    a non-real KV slot. Canary-attached pools mirror that contract by reserving canary slot 0.
+    A forward skips inaccessible slots and reports them as unbound. A chain
+    link requires an adjacent visible predecessor, except at position zero,
+    where the chain starts from the anchor.
 
     Implementation:
         - CUDA __global__ `canary_verify_kernel`: fixed 1-D grid `(kPersistentBlocks=64, 1, 1)` blocks ×
@@ -348,9 +355,8 @@ def launch_canary_verify_kernel(
               RealKvSource access invariant) and splitmix64-fold them into running_real_kv_hash.
         - Compare expected vs stored (chain hash, position, real_kv_hash) and accumulate fail_reason bits; if
           non-zero → record_violation().
-        - record_violation(): idx = atomicAdd(violation_write_index, 1); if idx < ring_capacity, atomic-write
-          the 8 int64 fields to violation_ring[idx] (kernel_kind, slot_idx, position, stored vs expected
-          fields, fail_reason).
+        - record_violation() atomically reserves a row with a counter that saturates at
+          INT32_MAX. Only indices below ring_capacity write to the ring.
         - Counters: each thread maintains a local count of active entries it processed, warp-reduces via
           ``__shfl_down_sync`` (offsets 16..1), then the warp leader (lane 0) does a single atomicAdd of the
           warp's summed count into slot_run_counter. kernel_run_counter += 1: single thread (tid == 0) does an
@@ -389,14 +395,22 @@ def launch_canary_verify_kernel(
             plan=plan,
             check_verify_expected_token=check_verify_expected_token,
             check_fingerprint=check_fingerprint,
+            skip_unknown_stored_token=skip_unknown_stored_token,
         )
         return
 
     label_rows = as_label_rows(canary_buf)
-    _assert_contiguous(plan.verify_slot_indices, "plan.verify_slot_indices")
+    forward = isinstance(plan, ForwardChecks)
+    slots = plan.verify_slot_indices
+    _assert_contiguous(slots, "plan.verify_slot_indices")
     _assert_contiguous(plan.verify_expected_tokens, "plan.verify_expected_tokens")
-    _assert_contiguous(plan.verify_expected_positions, "plan.verify_expected_positions")
-    _assert_contiguous(plan.verify_prev_slot_indices, "plan.verify_prev_slot_indices")
+    if not forward:
+        _assert_contiguous(
+            plan.verify_expected_positions, "plan.verify_expected_positions"
+        )
+        _assert_contiguous(
+            plan.verify_prev_slot_indices, "plan.verify_prev_slot_indices"
+        )
     _assert_contiguous(plan.verify_num_valid, "plan.verify_num_valid")
     _assert_contiguous(plan.enable, "plan.enable")
     _assert_contiguous(context.violation_ring, "violation_ring")
@@ -411,13 +425,24 @@ def launch_canary_verify_kernel(
     module = _jit_canary_verify_module(
         check_verify_expected_token,
         check_fingerprint,
+        forward,
     )
     module.canary_verify_step_cuda(
         label_rows,
-        plan.verify_slot_indices,
+        slots,
         plan.verify_expected_tokens,
-        plan.verify_expected_positions,
-        plan.verify_prev_slot_indices,
+        None if forward else plan.verify_expected_positions,
+        None if forward else plan.verify_prev_slot_indices,
+        plan.offsets if forward else None,
+        plan.history_offsets if forward else None,
+        plan.token_shift if forward else 0,
+        plan.row_layout if forward else None,
+        plan.observations if forward else None,
+        plan.first if forward else 1,
+        plan.rows.sink_tokens if forward else 0,
+        plan.rows.page_size if forward else 1,
+        slots.dtype == torch.int64,
+        plan.reference_limit if forward else 0,
         plan.verify_num_valid,
         plan.enable,
         int(context.kernel_kind),
@@ -432,14 +457,17 @@ def launch_canary_verify_kernel(
         source_params,
         len(real_kv_sources),
         int(context.real_kv_hash_mode),
+        bool(check_verify_expected_token and skip_unknown_stored_token),
     )
 
 
 @cache_once
 def _jit_canary_verify_module(
-    check_verify_expected_token: bool, check_fingerprint: bool
+    check_verify_expected_token: bool,
+    check_fingerprint: bool,
+    compact: bool = False,
 ) -> Module:
-    args = make_cpp_args(check_verify_expected_token, check_fingerprint)
+    args = make_cpp_args(check_verify_expected_token, check_fingerprint, compact)
     return load_jit(
         "kv_canary_verify",
         *args,
